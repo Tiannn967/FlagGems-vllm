@@ -14,15 +14,24 @@
 
 import dataclasses
 import math
+import os
 import random
+import statistics
 from typing import Optional
 
 import pytest
 import torch
+import yaml
 
 import flaggems_vllm
 
 from . import base
+from .flash_mla_replay import (
+    FULL_REPLAY_SHAPE_DESC,
+    generate_model1_fp8_kv_cache,
+    make_full_replay_input,
+    validate_full_replay_shape,
+)
 
 try:
     from vllm.third_party.flashmla.flash_mla_interface import (
@@ -33,15 +42,29 @@ try:
     )
 
     HAS_CUDA_FLASHMLA = True
+    CUDA_FLASHMLA_SOURCE = "vllm.third_party.flashmla.flash_mla_interface"
 except ImportError:
-    HAS_CUDA_FLASHMLA = False
+    try:
+        # HCU vLLM packages FlashMLA separately instead of under vllm.third_party.
+        from flash_mla.flash_mla_interface import (
+            flash_mla_with_kvcache as cuda_flash_mla,
+        )
+        from flash_mla.flash_mla_interface import (
+            get_mla_metadata as cuda_get_mla_metadata,
+        )
 
-from flaggems_vllm.ops.flash_mla_with_kvcache import (
-    flash_mla_with_kvcache as triton_flash_mla,
-)
+        HAS_CUDA_FLASHMLA = True
+        CUDA_FLASHMLA_SOURCE = "flash_mla.flash_mla_interface"
+    except ImportError:
+        HAS_CUDA_FLASHMLA = False
+        CUDA_FLASHMLA_SOURCE = None
+
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
+
+# Match the operator selected by the backend registration and functional tests.
+triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 
 FP8_MAX = 448.0
 
@@ -121,70 +144,47 @@ def generate_v32_fp8_kv_cache(
     return kv_cache
 
 
-def generate_model1_fp8_kv_cache(
-    num_pages, page_block_size, h_kv=1, d_nope=448, d_rope=64, device="cuda"
+def _cuda_wrapper(
+    q,
+    k_cache,
+    block_table,
+    cache_seqlens,
+    head_dim_v,
+    replay_native_meta=None,
+    replay_candidate_meta=None,
+    **kwargs,
 ):
-    """Generate MODEL1 page-oriented KV cache data (584 bytes per token)."""
-    assert h_kv == 1, "FlashMLA sparse decode currently supports h_kv == 1"
-    total_tokens = num_pages * page_block_size
-    token_data_bytes = d_nope + d_rope * 2
-    scale_bytes = 8
-
-    nope_data = (
-        torch.randn(total_tokens, d_nope, dtype=torch.bfloat16, device=device) * 0.1
-    )
-    groups = nope_data.reshape(total_tokens, 7, 64).float()
-    block_max = torch.clamp(groups.abs().amax(dim=-1), min=1e-4)
-    exponent = torch.ceil(torch.log2(block_max / FP8_MAX))
-    scales = torch.exp2(exponent)
-    fp8_data = (
-        torch.clamp(groups / scales[:, :, None], -FP8_MAX, FP8_MAX)
-        .reshape(total_tokens, d_nope)
-        .to(torch.float8_e4m3fn)
-    )
-    rope_data = (
-        torch.randn(total_tokens, d_rope, dtype=torch.bfloat16, device=device) * 0.1
-    )
-
-    data_bytes = torch.empty(
-        total_tokens, token_data_bytes, dtype=torch.uint8, device=device
-    )
-    data_bytes[:, :d_nope] = fp8_data.view(torch.uint8).reshape(total_tokens, d_nope)
-    data_bytes[:, d_nope:] = rope_data.view(torch.uint8).reshape(total_tokens, 128)
-
-    encoded_scales = torch.zeros(
-        total_tokens, scale_bytes, dtype=torch.uint8, device=device
-    )
-    encoded_scales[:, :7] = torch.clamp(exponent + 127.0, 0, 255).to(torch.uint8)
-
-    kv_cache = torch.zeros(
-        num_pages, page_block_size, h_kv, 584, dtype=torch.uint8, device=device
-    )
-    page_flat = kv_cache.view(num_pages, -1)
-    page_flat[:, : page_block_size * token_data_bytes] = data_bytes.reshape(
-        num_pages, page_block_size * token_data_bytes
-    )
-    page_flat[:, page_block_size * token_data_bytes :] = encoded_scales.reshape(
-        num_pages, page_block_size * scale_bytes
-    )
-    return kv_cache
-
-
-def _cuda_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    meta, _ = cuda_get_mla_metadata()
+    meta = replay_native_meta
+    if meta is None:
+        meta, _ = cuda_get_mla_metadata()
     return cuda_flash_mla(
         q, k_cache, block_table, cache_seqlens, head_dim_v, meta, **kwargs
     )
 
 
-def _triton_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    meta, _ = triton_get_mla_metadata()
+def _triton_wrapper(
+    q,
+    k_cache,
+    block_table,
+    cache_seqlens,
+    head_dim_v,
+    replay_native_meta=None,
+    replay_candidate_meta=None,
+    **kwargs,
+):
+    meta = replay_candidate_meta
+    if meta is None:
+        meta, _ = triton_get_mla_metadata()
     return triton_flash_mla(
         q, k_cache, block_table, cache_seqlens, head_dim_v, meta, **kwargs
     )
 
 
 class FlashMLAWithKVCacheBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = (
+        "batch, seq_q, num_heads_q, head_dim_k, head_dim_v, topk, page_block_size"
+    )
+
     def __init__(self):
         super().__init__(
             "flash_mla_with_kvcache",
@@ -195,11 +195,184 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = []
+        self._replay_params = None
+        self._full_replay_shapes = None
+        self._replay_latency_pair = None
+        if shape_file_path is None:
+            return
+        with open(shape_file_path, encoding="utf-8") as stream:
+            config = yaml.safe_load(stream)
+        if config is None:
+            return
+        if not isinstance(config, dict):
+            raise ValueError("FlashMLA shape file must contain a YAML mapping")
+        if self.op_name not in config:
+            return
+        op_config = config[self.op_name]
+        if not isinstance(op_config, dict):
+            raise ValueError(f"{self.op_name} shape config must be a mapping")
+        shapes = op_config.get("shapes")
+        if not isinstance(shapes, list) or not shapes:
+            raise ValueError(f"{self.op_name} requires a nonempty shapes list")
+        lengths = {
+            len(shape) if isinstance(shape, (list, tuple)) else None for shape in shapes
+        }
+        if lengths == {15}:
+            self._full_replay_shapes = [
+                validate_full_replay_shape(shape) for shape in shapes
+            ]
+            self.shapes = self._full_replay_shapes
+            self.shape_desc = FULL_REPLAY_SHAPE_DESC
+            return
+        if lengths != {7}:
+            raise ValueError(
+                "FlashMLA shapes must consistently contain seven or fifteen dimensions"
+            )
+        params = [self.replay_param_from_shape(shape) for shape in shapes]
+        self.shapes = [tuple(shape) for shape in shapes]
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
+        self._replay_params = params
+
+    @staticmethod
+    def replay_param_from_shape(shape):
+        """Bind the seven logged dimensions to a sparse decode workload.
+
+        The trace does not record dtype, cache capacity or optional arguments.
+        Use the existing BF16/FP8 benchmark defaults: MODEL1 has a sink, dynamic
+        topk lengths and 512 cache pages, without an extra cache. V32 has a sink
+        without dynamic lengths. Neither passes an output buffer, matching the
+        HCU FlashMLA reference interface, which has no out keyword argument.
+        """
+        if (
+            not isinstance(shape, (list, tuple))
+            or len(shape) != 7
+            or any(type(dim) is not int or dim <= 0 for dim in shape)
+        ):
+            raise ValueError(
+                f"Invalid FlashMLA replay shape {shape!r}: expected seven positive integers"
+            )
+        batch, seq_q, h_q, d_qk, d_v, topk, page_block_size = shape
+        if (
+            seq_q != 1
+            or h_q not in (64, 128)
+            or d_qk not in (512, 576)
+            or d_v != 512
+            or topk % 64
+        ):
+            raise ValueError(
+                f"Unsupported FlashMLA replay shape {shape!r}: requires seq_q=1, "
+                "h_q=64/128, d_qk=512/576, d_v=512 and topk divisible by 64"
+            )
+        return TestParam(
+            batch=batch,
+            topk=topk,
+            h_q=h_q,
+            d_qk=d_qk,
+            d_v=d_v,
+            page_block_size=page_block_size,
+            num_pages=512 if d_qk == 512 else None,
+            is_fp8=True,
+            have_attn_sink=True,
+            have_topk_length=d_qk == 512,
+            use_out=False,
+        )
 
     def get_input_iter(self, dtype):
-        _ = dtype
-        for param in self.get_performance_test_params():
-            yield from self.make_input(param)
+        if self._full_replay_shapes is not None:
+            for shape in self._full_replay_shapes:
+                self._replay_latency_pair = None
+                inputs = make_full_replay_input(shape, device=self.device, dtype=dtype)
+                kwargs = inputs[-1]
+                kwargs["replay_native_meta"], _ = cuda_get_mla_metadata()
+                kwargs["replay_candidate_meta"], _ = triton_get_mla_metadata()
+                yield inputs
+            return
+        params = (
+            self._replay_params
+            if self._replay_params is not None
+            else self.get_performance_test_params()
+        )
+        for param in params:
+            yield from self.make_input(dataclasses.replace(param, dtype=dtype))
+
+    def record_shapes(
+        self, q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+    ):
+        if self._full_replay_shapes is not None:
+            extra_cache = kwargs.get("extra_k_cache")
+            extra_indices = kwargs.get("extra_indices_in_kvcache")
+            return [
+                *q.shape,
+                head_dim_v,
+                kwargs["indices"].shape[-1],
+                k_cache.shape[1],
+                k_cache.shape[0],
+                k_cache.shape[-1],
+                k_cache.stride(0),
+                extra_cache.shape[0] if extra_cache is not None else 0,
+                extra_cache.shape[1] if extra_cache is not None else 0,
+                extra_cache.shape[-1] if extra_cache is not None else 0,
+                extra_indices.shape[-1] if extra_indices is not None else 0,
+                extra_cache.stride(0) if extra_cache is not None else 0,
+            ]
+        if self._replay_params is None:
+            return super().record_shapes(
+                q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+            )
+        return [*q.shape, head_dim_v, kwargs["indices"].shape[-1], k_cache.shape[1]]
+
+    def get_latency(self, op, *args, **kwargs):
+        if self._full_replay_shapes is None:
+            return super().get_latency(op, *args, **kwargs)
+        if base.Config.mode != base.consts.BenchMode.CUDAGRAPH:
+            raise ValueError("Complete FlashMLA replay uses --mode cudagraph")
+        if self._replay_latency_pair is None:
+            rounds = int(os.environ.get("FLASH_MLA_REPLAY_ROUNDS", "3"))
+            samples = int(os.environ.get("FLASH_MLA_REPLAY_SAMPLES", "10"))
+            rep_ms = float(os.environ.get("FLASH_MLA_REPLAY_REP_MS", "50"))
+            if rounds < 1 or samples < 1 or not math.isfinite(rep_ms) or rep_ms <= 0:
+                raise ValueError("FlashMLA replay timing budgets must be positive")
+            funcs = {
+                "native": lambda: self.torch_op(*args, **kwargs),
+                "candidate": lambda: self.gems_op(*args, **kwargs),
+            }
+            # Initialize native planning and finish candidate compilation/autotune
+            # before timing repeated calls on each input's own reusable metadata.
+            funcs["native"]()
+            funcs["candidate"]()
+            base.torch_device_fn.synchronize()
+            round_latencies = {name: [] for name in funcs}
+            for round_idx in range(rounds):
+                timings = {name: [] for name in funcs}
+                for sample_idx in range(samples):
+                    order = ("native", "candidate")
+                    if (round_idx + sample_idx) % 2:
+                        order = order[::-1]
+                    for name in order:
+                        timings[name].append(
+                            base.do_bench_cudagraph(
+                                funcs[name], rep=rep_ms, return_mode="median"
+                            )
+                        )
+                for name in funcs:
+                    round_latencies[name].append(statistics.median(timings[name]))
+            self._replay_latency_pair = {
+                name: statistics.median(values)
+                for name, values in round_latencies.items()
+            }
+            print(
+                f"FlashMLA full replay timing: rounds={rounds}, samples={samples}, "
+                f"rep_ms={rep_ms:g}, schedule=reuse_per_configuration, "
+                f"native_round_ms={round_latencies['native']}, "
+                f"candidate_round_ms={round_latencies['candidate']}"
+            )
+        if op is self.torch_op:
+            return self._replay_latency_pair["native"]
+        if op is self.gems_op:
+            return self._replay_latency_pair["candidate"]
+        raise ValueError(
+            "Complete FlashMLA replay can time only its native/candidate pair"
+        )
 
     @staticmethod
     def get_performance_test_params():
@@ -450,5 +623,11 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 @pytest.mark.flash_mla_with_kvcache
 @pytest.mark.skipif(not HAS_CUDA_FLASHMLA, reason="vLLM FlashMLA not installed")
 def test_flash_mla_with_kvcache():
+    print(f"FlashMLA baseline: {CUDA_FLASHMLA_SOURCE}")
+    print(f"FlashMLA candidate: {triton_flash_mla.__module__}")
+    print(
+        f"FlashMLA compiler: triton={base.triton.__version__}, "
+        f"AMDGCN_USE_BUFFER_OPS={os.environ.get('AMDGCN_USE_BUFFER_OPS', 'default')}"
+    )
     bench = FlashMLAWithKVCacheBenchmark()
     bench.run()

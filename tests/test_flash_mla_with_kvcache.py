@@ -39,7 +39,9 @@ except ImportError:
 
 # Triton implementation under test
 import flaggems_vllm
-from flaggems_vllm.ops.flash_mla_with_kvcache import FlashMLASchedMeta
+from flaggems_vllm.ops.flash_mla_with_kvcache import (
+    FlashMLASchedMeta,
+)
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
@@ -186,11 +188,11 @@ def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
 
 pytestmark = [
     pytest.mark.flash_mla_with_kvcache,
-    pytest.mark.skipif(
-        not (VLLM_AVAILABLE and CUDA_AVAILABLE),
-        reason="vLLM FlashMLA and CUDA are required",
-    ),
+    pytest.mark.skipif(not CUDA_AVAILABLE, reason="a CUDA or ROCm device is required"),
 ]
+requires_vllm_reference = pytest.mark.skipif(
+    not VLLM_AVAILABLE, reason="the vLLM FlashMLA reference interface is required"
+)
 
 
 # Twenty shapes per layout, taken from decode traces: GLM-5.2 runs V32 with 64
@@ -251,6 +253,7 @@ if cfg.QUICK_MODE:
 
 
 @pytest.mark.flash_mla_with_kvcache
+@requires_vllm_reference
 @pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
 @pytest.mark.parametrize("batch,h_q,topk,page_block_size,num_pages", V32_SHAPES)
 def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, scale_fmt):
@@ -310,6 +313,7 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 
 
 @pytest.mark.flash_mla_with_kvcache
+@requires_vllm_reference
 @pytest.mark.parametrize(
     "batch,h_q,topk,extra_topk,extra_page_block_size", MODEL1_SHAPES
 )
@@ -388,6 +392,7 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
     check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
 
 
+@requires_vllm_reference
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
     print("\n=== test_dense_decode_seq_q1 ===")

@@ -1,0 +1,223 @@
+flash_mla_with_kvcache:
+  shapes:
+  - - 8
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 0
+    - 0
+    - 0
+    - 0
+    - 0
+  - - 8
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22529
+    - 128
+    - 584
+    - 512
+    - 74880
+  - - 8
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22528
+    - 256
+    - 584
+    - 512
+    - 149760
+  - - 16
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 0
+    - 0
+    - 0
+    - 0
+    - 0
+  - - 16
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22529
+    - 128
+    - 584
+    - 512
+    - 74880
+  - - 16
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22528
+    - 256
+    - 584
+    - 512
+    - 149760
+  - - 24
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 0
+    - 0
+    - 0
+    - 0
+    - 0
+  - - 24
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22529
+    - 128
+    - 584
+    - 512
+    - 74880
+  - - 24
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22528
+    - 256
+    - 584
+    - 512
+    - 149760
+  - - 32
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 0
+    - 0
+    - 0
+    - 0
+    - 0
+  - - 32
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22529
+    - 128
+    - 584
+    - 512
+    - 74880
+  - - 32
+    - 1
+    - 64
+    - 512
+    - 512
+    - 128
+    - 256
+    - 354
+    - 584
+    - 149760
+    - 22528
+    - 256
+    - 584
+    - 512
+    - 149760
+  shape_desc: batch, seq_q, num_heads_q, head_dim_k, head_dim_v, topk, main_page_size,
+    main_num_pages, main_token_bytes, main_page_stride, extra_num_pages, extra_page_size,
+    extra_token_bytes, extra_topk, extra_page_stride
+  case_ids:
+  - b8-mainp256-extrap0-08a8a8e94110
+  - b8-mainp256-extrap128-9432d0db744b
+  - b8-mainp256-extrap256-4cff0454cdf3
+  - b16-mainp256-extrap0-cfe8779d3af9
+  - b16-mainp256-extrap128-dc3cb3921c7f
+  - b16-mainp256-extrap256-8129641fab0a
+  - b24-mainp256-extrap0-909bbe24d671
+  - b24-mainp256-extrap128-f2c96362e897
+  - b24-mainp256-extrap256-7cdc4fac733f
+  - b32-mainp256-extrap0-8b5daa7ef59f
+  - b32-mainp256-extrap128-a804a19885d5
+  - b32-mainp256-extrap256-7eaa902fc04d
+  counts:
+  - 368016
+  - 3312144
+  - 3680160
+  - 240000
+  - 2160000
+  - 2656424
+  - 240000
+  - 2160000
+  - 2400000
+  - 240000
+  - 2160000
+  - 2698224
+  source_xlsx: /worksapce/DeepSeek-V4.1-Flash-Hygon-replay-all-c1-32-d500-t15-flashmla-flagtree_flash_mla_with_kvcache_20261130-210435-906298.xlsx
+  input_values: synthetic; BF16 q; MODEL1 FP8 page-packed caches with recorded full
+    capacities and padded page strides; full lengths; random indices across complete
+    capacities with page boundaries; seed 17; default softmax scale; sinks include
+    +/-inf
+  schedule_policy: reuse_per_configuration
+  timing:
+    rounds: 3
+    samples_per_round: 10
+    rep_ms: 50
+    mode: cudagraph
+    l2_flush: false
