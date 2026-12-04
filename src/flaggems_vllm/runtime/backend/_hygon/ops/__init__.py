@@ -23,6 +23,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_model1 import (
+    can_use_model1_hygon,
+    sparse_decode_model1_hygon,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -45,7 +49,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import gdn_w8a16
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
     gdn_w8a16 as gdn_w8a16_int8,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import quantize_gdn_state_int8
+from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
+    quantize_gdn_state_int8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F401
     gemma_rms_norm,
 )
@@ -101,6 +107,8 @@ __all__ = [
     "mhc_pre_broadcast",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
+    "can_use_model1_hygon",
+    "sparse_decode_model1_hygon",
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
